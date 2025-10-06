@@ -19,11 +19,7 @@ RUN R -e "remotes::install_github('VForWaTer/json2aRgs')"
 # RUN rm json2aRgs_0.3.0.tar.gz
 
 # Install R dependencies for isric SoilGrids
-RUN apt-get install -y libudunits2-dev libgdal-dev libharfbuzz-dev libfribidi-dev
-RUN R -e "install.packages('exactextractr')"
-
-# Install R dependencies for isric SoilGrids
-RUN apt-get install -y libudunits2-dev libgdal-dev libharfbuzz-dev libfribidi-dev
+RUN apt-get install -y libudunits2-dev libgdal-dev libharfbuzz-dev libfribidi-dev libabsl-dev
 RUN R -e "install.packages('exactextractr')"
 
 # install json2args for Python
