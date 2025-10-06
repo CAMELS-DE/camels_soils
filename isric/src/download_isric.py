@@ -14,12 +14,14 @@ def download_isric_data(catchments: gpd.GeoDataFrame):
     # Variables to download
     variables = ["sand", "silt", "clay", "bdod", "cfvo", "soc"]
 
-    # Bounding box of catchments +- a 10% buffer
-    min_x, min_y, max_x, max_y = catchments.total_bounds
-    buffer_width, buffer_height = (max_x - min_x) * 0.1, (max_y - min_y) * 0.1
-    min_x, min_y, max_x, max_y = min_x - buffer_width, min_y - buffer_height, max_x + buffer_width, max_y + buffer_height
+    # Original catchment bounds (without buffer) for containment check
+    orig_min_x, orig_min_y, orig_max_x, orig_max_y = catchments.total_bounds
+    
+    # Bounding box of catchments +- a 10% buffer for download
+    buffer_width, buffer_height = (orig_max_x - orig_min_x) * 0.1, (orig_max_y - orig_min_y) * 0.1
+    min_x, min_y, max_x, max_y = orig_min_x - buffer_width, orig_min_y - buffer_height, orig_max_x + buffer_width, orig_max_y + buffer_height
 
-    # Only download for bounding box
+    # Only download for bounding box (with buffer)
     subsets = [('X', min_x, max_x), ('Y', min_y, max_y)]
 
     # Loop through the variables and download the data if it does not exist yet
@@ -37,10 +39,11 @@ def download_isric_data(catchments: gpd.GeoDataFrame):
             # check if data for the variable already exists
             if os.path.exists(path):
                 with rasterio.open(path) as isric:
-                    # check if the bounding box of the catchments is within the bounding box of the dem_merged.tif
-                    if min_x >= isric.bounds.left and max_x <= isric.bounds.right and min_y >= isric.bounds.bottom and max_y <= isric.bounds.top:
+                    # check if the bounding box of the catchments (WITHOUT buffer) is within the bounding box of the raster
+                    if orig_min_x >= isric.bounds.left and orig_max_x <= isric.bounds.right and orig_min_y >= isric.bounds.bottom and orig_max_y <= isric.bounds.top:
                         # add the depth to the depths_no_download list
                         depths_no_download.append(depth)
+                        print(f"{variable} --- Existing data covers catchments, keeping {depth}")
                     else:
                         # remove the existing file
                         os.remove(path)
