@@ -19,7 +19,10 @@ if (toolname == "") {
 
 } else if (toolname == "soil_attributes_isric") {
   # run Python script to download the ISRIC SoilGrids data if it does not exist yet
-  system("python3 /src/download_isric.py")
+  download_status <- system("python3 /src/download_isric.py")
+  if (download_status != 0) {
+    stop("SoilGrids download failed; extraction was not run.")
+  }
 
   # extract the ISRIC SoilGrids data
   extract_isric(catchments = data$catchments, 

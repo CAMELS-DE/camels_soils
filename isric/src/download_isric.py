@@ -1,91 +1,89 @@
 import os
-from owslib.wcs import WebCoverageService
+import math
+import tempfile
 
 import geopandas as gpd
 import rasterio
+from rasterio.windows import Window, from_bounds
 
 
 def download_isric_data(catchments: gpd.GeoDataFrame):
     """
-    Download ISRIC data from the WCS server if it does not already exist
-    and save to `/in/isric`.
-    
+    Download cropped SoilGrids VRTs with their nodata values to `/in/isric`.
     """
-    # Variables to download
     variables = ["sand", "silt", "clay", "bdod", "cfvo", "soc"]
+    depths = ["0-5cm", "5-15cm", "15-30cm", "30-60cm", "60-100cm", "100-200cm"]
 
-    # Original catchment bounds (without buffer) for containment check
     orig_min_x, orig_min_y, orig_max_x, orig_max_y = catchments.total_bounds
-    
-    # Bounding box of catchments +- a 10% buffer for download
+    if not all(math.isfinite(value) for value in catchments.total_bounds):
+        raise ValueError("Catchment bounds must be finite.")
+
     buffer_width, buffer_height = (orig_max_x - orig_min_x) * 0.1, (orig_max_y - orig_min_y) * 0.1
-    min_x, min_y, max_x, max_y = orig_min_x - buffer_width, orig_min_y - buffer_height, orig_max_x + buffer_width, orig_max_y + buffer_height
+    bounds = (
+        orig_min_x - buffer_width, orig_min_y - buffer_height,
+        orig_max_x + buffer_width, orig_max_y + buffer_height,
+    )
+    required_bounds = (orig_min_x, orig_min_y, orig_max_x, orig_max_y)
 
-    # Only download for bounding box (with buffer)
-    subsets = [('X', min_x, max_x), ('Y', min_y, max_y)]
-
-    # Loop through the variables and download the data if it does not exist yet
     for variable in variables:
-        # Depths to download
-        depths = ["0-5cm", "5-15cm", "15-30cm", "30-60cm", "60-100cm", "100-200cm"]
-
-        # Depths that do not need to be downloaded again
-        depths_no_download = []
-
         for depth in depths:
-            # path to the tiff file
-            path = f"/in/isric/{variable}/{variable}_{depth}_mean.tiff"
+            layer = f"{variable}_{depth}_mean"
+            url = f"https://files.isric.org/soilgrids/latest/data/{variable}/{layer}.vrt"
+            path = f"/in/isric/{variable}/{layer}.tiff"
+            download_soilgrids_layer(url, path, bounds, required_bounds)
 
-            # check if data for the variable already exists
-            if os.path.exists(path):
-                with rasterio.open(path) as isric:
-                    # check if the bounding box of the catchments (WITHOUT buffer) is within the bounding box of the raster
-                    if orig_min_x >= isric.bounds.left and orig_max_x <= isric.bounds.right and orig_min_y >= isric.bounds.bottom and orig_max_y <= isric.bounds.top:
-                        # add the depth to the depths_no_download list
-                        depths_no_download.append(depth)
-                        print(f"{variable} --- Existing data covers catchments, keeping {depth}")
-                    else:
-                        # remove the existing file
-                        os.remove(path)
-                        print(f"Removed existing file {path} as it does not cover the input catchments.")
 
-        # remove the depths that do not need to be downloaded
-        depths = [depth for depth in depths if depth not in depths_no_download]
+def download_soilgrids_layer(url, path, bounds, required_bounds):
+    if os.path.exists(path):
+        with rasterio.open(path) as existing:
+            if (existing.tags().get("SOILGRIDS_VRT") == url
+                    and existing.nodata is not None and existing.nodata != 0
+                    and contains_bounds(existing.bounds, required_bounds)):
+                print(f"Keeping cached raster {path}")
+                return
 
-        if depths_no_download:
-            print(f"{variable} --- Data already exists and covers the input catchments, skipping download of {[f'{variable}_{depth}.tiff' for depth in depths_no_download]}.")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    print(f"Downloading {url} to {path}")
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"):
+        with rasterio.open(url) as source:
+            if source.nodata is None or source.nodata == 0:
+                raise ValueError(f"SoilGrids source has no usable nodata value: {url}")
+            if source.crs is None or not contains_bounds(source.bounds, required_bounds):
+                raise ValueError(f"SoilGrids source has no CRS or does not cover catchments: {url}")
 
-        # check if there are any depths to download
-        if not depths:
-            continue
+            cropped_bounds = (
+                max(bounds[0], source.bounds.left), max(bounds[1], source.bounds.bottom),
+                min(bounds[2], source.bounds.right), min(bounds[3], source.bounds.top),
+            )
+            window = from_bounds(*cropped_bounds, transform=source.transform)
+            col_off, row_off = math.floor(window.col_off), math.floor(window.row_off)
+            col_end = min(source.width, math.ceil(window.col_off + window.width))
+            row_end = min(source.height, math.ceil(window.row_off + window.height))
+            window = Window(col_off, row_off, col_end - col_off, row_end - row_off)
+            profile = source.profile.copy()
+            profile.update(
+                driver="GTiff", width=window.width, height=window.height,
+                transform=source.window_transform(window), compress="deflate",
+                tiled=True, blockxsize=256, blockysize=256,
+            )
 
-        # start the WCS service
-        wcs = WebCoverageService(f"http://maps.isric.org/mapserv?map=/map/{variable}.map", version="2.0.1")
+            # Keep the old raster intact until the replacement is fully written.
+            with tempfile.TemporaryDirectory(prefix=".soilgrids-", dir=os.path.dirname(path)) as tmpdir:
+                tmp_path = os.path.join(tmpdir, "layer.tiff")
+                with rasterio.open(tmp_path, "w", **profile) as output:
+                    output.update_tags(SOILGRIDS_VRT=url)
+                    for _, block in output.block_windows(1):
+                        source_block = Window(
+                            window.col_off + block.col_off, window.row_off + block.row_off,
+                            block.width, block.height,
+                        )
+                        output.write(source.read(1, window=source_block), 1, window=block)
+                os.replace(tmp_path, path)
 
-        # get the coverage ids, only load the mean (there is also percentiles and uncertainty)
-        coverage_ids = [content for content in wcs.contents if variable in content and "mean" in content]
 
-        # filter the coverage ids by the depths
-        coverage_ids = [coverage_id for coverage_id in coverage_ids if any(depth in coverage_id for depth in depths)]
-
-        # create the variable folder to store .tiffs if it does not exist
-        if not os.path.exists(f"/in/isric/{variable}"):
-            os.makedirs(f"/in/isric/{variable}")
-
-        for coverage_id in coverage_ids:            
-            # get the response
-            response = wcs.getCoverage(
-                identifier=[coverage_id], 
-                crs="http://www.opengis.net/def/crs/EPSG/0/152160",
-                subsets=subsets, 
-                resx=250, resy=250, 
-                format="image/tiff")
-            
-            # save the tiff file
-            with open(f"/in/isric/{variable}/{coverage_id}.tiff", "wb") as file:
-                file.write(response.read())
-
-        print(f"{variable} --- Downloaded {[coverage_id + '.tiff' for coverage_id in coverage_ids]}")
+def contains_bounds(outer, inner):
+    return (outer.left <= inner[0] and outer.bottom <= inner[1]
+            and outer.right >= inner[2] and outer.top >= inner[3])
 
 
 if __name__ == "__main__":

@@ -22,6 +22,10 @@ extract_isric <- function(catchments, id_field_name_catchments) {
       filename <- paste("/in/isric/", variable, "/", variable, "_", depth, "_mean.tiff", sep = "")
       isric <- terra::rast(filename)
 
+      # Set the CRS for ISRIC data (Interrupted Goode Homolosine)
+      crs_isric <- 'PROJCS["Interrupted_Goode_Homolosine",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Interrupted_Goode_Homolosine"],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH]]'
+      terra::crs(isric) <- crs_isric
+
       # Transform catchments to match the raster coordinate system
       catchments <- sf::st_transform(catchments, sf::st_crs(isric))
 
